@@ -315,46 +315,22 @@ const AdminManagePapers = () => {
 
       showMessage('Starting download...', 'info');
       
-      // Call the download service
-      const response = await paperService.downloadPaper(paper.id, user.id);
-      
-      // Check if response is valid
-      if (!response || !response.data) {
-        throw new Error('Invalid response from server');
-      }
+      // Call the preview service (uses auth headers via axios interceptor)
+      const response = await paperService.previewPaper(paper.id);
 
-      // Get content type from headers
-      const contentType = response.headers['content-type'] || 
-                         response.headers['Content-Type'] || 
-                         'application/pdf';
-      
-      // Create blob and download
-      const blob = new Blob([response.data], { type: contentType });
-      
-      // Check if blob is valid
-      if (blob.size === 0) {
-        throw new Error('Downloaded file is empty');
-      }
+      if (!response || !response.data) throw new Error('Invalid preview response from server');
+
+      const blob = response.data instanceof Blob
+        ? response.data
+        : new Blob([response.data], { type: paper.contentType || 'application/pdf' });
 
       const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      
-      // Generate filename - prefer paper filename, fallback to title
-      let filename = paper.filename;
-      if (!filename) {
-        const cleanTitle = paper.title ? paper.title.replace(/[^a-z0-9]/gi, '_').toLowerCase() : 'paper';
-        const extension = contentType.includes('pdf') ? 'pdf' : 'docx';
-        filename = `${cleanTitle}.${extension}`;
-      }
-      
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-      
-      showMessage('Download completed successfully', 'success');
+      window.open(url, '_blank', 'noopener,noreferrer');
+
+      // Revoke after a while so the browser can render the PDF
+      setTimeout(() => window.URL.revokeObjectURL(url), 60 * 1000);
+
+      showMessage('Preview opened successfully', 'success');
     } catch (error) {
       console.error('Error downloading paper:', error);
       let errorMessage = 'Download failed';
@@ -614,9 +590,9 @@ const AdminManagePapers = () => {
                         onClick={() => handleDownload(paper)}
                         className="admin-btn admin-btn-primary"
                         style={{ padding: '8px', minWidth: '40px' }}
-                        title="Download paper"
+                        title="Preview paper"
                       >
-                        <FiDownload />
+                        <FiFileText />
                       </button>
                       <button
                         onClick={() => handleEditClick(paper)}

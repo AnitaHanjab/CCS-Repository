@@ -5,25 +5,13 @@ const mongoose = require('mongoose');
 const crypto = require('crypto');
 const User = require('../models/User');
 const PaperRequest = require('../models/PaperRequest');
+const { requireAuth, optionalAuth, requireRole } = require('../middleware/auth');
+const { encryptBuffer, createDecryptStream } = require('../utils/encryption');
+const { writeAudit } = require('../utils/audit');
+const { validateResearchPaper } = require('../utils/paperValidation');
 const router = express.Router();
 
-// Middleware to check if user is admin or moderator
-const requireAdminOrModerator = async (req, res, next) => {
-  const userRole = req.headers['user-role'];
-  if (!userRole || !['admin', 'moderator'].includes(userRole)) {
-    return res.status(403).json({ message: 'Access denied. Admin or moderator privileges required.' });
-  }
-  next();
-};
-
-// Middleware to check if user is admin only
-const requireAdminOnly = async (req, res, next) => {
-  const userRole = req.headers['user-role'];
-  if (!userRole || userRole !== 'admin') {
-    return res.status(403).json({ message: 'Access denied. Admin privileges required.' });
-  }
-  next();
-};
+const isPrivilegedRole = (role) => ['admin', 'moderator'].includes(role);
 
 // Configure multer for memory storage
 const upload = multer({ 
@@ -53,20 +41,24 @@ mongoose.connection.once('open', () => {
   gfs = new GridFSBucket(mongoose.connection.db, {
     bucketName: 'papers'
   });
+
+  // Enforce content-based uniqueness at DB level (prevents race-condition duplicates).
+  mongoose.connection.db.collection('papers.files')
+    .createIndex({ 'metadata.fileHash': 1 }, { unique: true, sparse: true })
+    .catch((error) => {
+      console.error('Failed to ensure unique file hash index:', error.message);
+    });
 });
 
 // Upload paper(s) - supports single or multiple file uploads
-router.post('/upload', upload.array('papers', 10), async (req, res) => {
+router.post('/upload', requireAuth, upload.array('papers', 10), async (req, res) => {
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ message: 'No files uploaded' });
     }
 
-    const { userId, title, description, journal, year, authors, tags, doi, publisher, sdgs, category } = req.body;
-    
-    if (!userId) {
-      return res.status(400).json({ message: 'User ID is required' });
-    }
+    const { title, description, journal, year, authors, tags, doi, publisher, sdgs, category } = req.body;
+    const userId = req.user.id;
 
     // Parse JSON fields
     let parsedAuthors = [];
@@ -86,34 +78,23 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
       return crypto.createHash('md5').update(fileBuffer).digest('hex');
     };
 
-    // Helper function to validate if file is blank (not empty content)
-    const validateFile = (fileBuffer, fileSize) => {
-      // Check file size (minimum 1KB for a valid paper)
-      if (fileSize < 1024) {
-        return {
-          valid: false,
-          reason: 'File is too small. Please upload a complete research paper (minimum 1KB).'
-        };
-      }
-
-      // Check if file appears to be blank (very small content)
-      // For PDFs, check if content has actual text
-      if (fileSize < 5000) { // Less than 5KB might indicate blank/minimal content
-        return {
-          valid: false,
-          reason: 'File appears to be blank or too small for a research paper.'
-        };
-      }
-
-      return { valid: true };
+    const calculateIntegrityHash = (fileBuffer) => {
+      return crypto.createHash('sha256').update(fileBuffer).digest('hex');
     };
+
+    const seenHashesInRequest = new Set();
 
     // Process all files
     const uploadPromises = req.files.map(async (file) => {
       return new Promise(async (resolve, reject) => {
         try {
           // Step 1: Validate file content
-          const validation = validateFile(file.buffer, file.size);
+          const validation = await validateResearchPaper(file, {
+            title,
+            description,
+            tags: parsedTags,
+            filename: file.originalname
+          });
           if (!validation.valid) {
             return resolve({
               filename: file.originalname,
@@ -124,6 +105,16 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
 
           // Step 2: Calculate file hash
           const fileHash = calculateFileHash(file.buffer);
+          const integritySha256 = calculateIntegrityHash(file.buffer);
+
+          if (seenHashesInRequest.has(fileHash)) {
+            return resolve({
+              filename: file.originalname,
+              success: false,
+              error: 'Duplicate file detected in this upload batch. Please upload each paper only once.'
+            });
+          }
+          seenHashesInRequest.add(fileHash);
 
           // Step 3: Check for duplicate files
           const existingFiles = await gfs.find({ 'metadata.fileHash': fileHash }).toArray();
@@ -136,6 +127,7 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
           }
 
           // Step 4: Upload the file
+          const encrypted = encryptBuffer(file.buffer, 'FILE_ENCRYPTION_KEY');
           const uploadStream = gfs.openUploadStream(file.originalname, {
             metadata: {
               userId: userId,
@@ -153,6 +145,8 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
               contentType: file.mimetype,
               size: file.size,
               fileHash: fileHash, // Store hash for deduplication
+              integritySha256,
+              fileEnc: encrypted.meta,
               isValidPaper: true,
               approvalStatus: 'pending', // Paper requires admin/moderator approval
               approvedBy: null,
@@ -173,6 +167,13 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
 
           // Handle upload completion
           uploadStream.on('finish', () => {
+            writeAudit(req, {
+              action: 'paper.uploaded',
+              result: 'success',
+              targetType: 'Paper',
+              targetId: uploadStream.id.toString(),
+              details: { filename: file.originalname, size: file.size, approvalStatus: 'pending' }
+            });
             resolve({
               fileId: uploadStream.id,
               filename: file.originalname,
@@ -184,6 +185,13 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
 
           // Handle upload error
           uploadStream.on('error', (error) => {
+            if (error && error.code === 11000) {
+              return resolve({
+                filename: file.originalname,
+                success: false,
+                error: 'This file already exists in the repository. Upload cancelled to prevent duplicates.'
+              });
+            }
             resolve({
               filename: file.originalname,
               success: false,
@@ -192,7 +200,7 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
           });
 
           // Write file to GridFS
-          uploadStream.end(file.buffer);
+          uploadStream.end(encrypted.ciphertext);
         } catch (error) {
           resolve({
             filename: file.originalname,
@@ -212,12 +220,14 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
 
     // Prepare response message
     let message = '';
+    const failedFiles = uploadedFiles.filter(f => !f.success);
     if (successCount > 0 && failedCount === 0) {
       message = `${successCount} file(s) uploaded successfully`;
     } else if (successCount > 0 && failedCount > 0) {
       message = `${successCount} file(s) uploaded, ${failedCount} file(s) failed`;
     } else {
-      message = `All uploads failed`;
+      const firstFailureReason = failedFiles[0]?.error;
+      message = firstFailureReason ? `All uploads failed: ${firstFailureReason}` : 'All uploads failed';
     }
 
     res.status(successCount > 0 ? 201 : 400).json({
@@ -235,9 +245,12 @@ router.post('/upload', upload.array('papers', 10), async (req, res) => {
 });
 
 // Get user's papers (including papers where user is a co-author)
-router.get('/user/:userId', async (req, res) => {
+router.get('/user/:userId', requireAuth, async (req, res) => {
   try {
     const { userId } = req.params;
+    if (userId !== req.user.id && !isPrivilegedRole(req.user.role)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
     
     // Find papers where user is the main author (show all, including pending)
     const ownedFiles = await gfs.find({ 'metadata.userId': userId }).toArray();
@@ -249,8 +262,7 @@ router.get('/user/:userId', async (req, res) => {
     }).toArray();
     
     // Get user's role to determine what papers to show
-    const user = await User.findById(userId);
-    const isAdminOrModerator = user && ['admin', 'moderator'].includes(user.role);
+    const isAdminOrModerator = isPrivilegedRole(req.user.role);
     
     // Combine papers
     let allPaperFiles = [...ownedFiles];
@@ -306,10 +318,10 @@ router.get('/user/:userId', async (req, res) => {
 });
 
 // Download paper
-router.get('/download/:fileId', async (req, res) => {
+router.get('/download/:fileId', requireAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
-    const { userId } = req.query;
+    const authUserId = req.user.id;
 
     // Find the file
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(fileId) }).toArray();
@@ -323,21 +335,21 @@ router.get('/download/:fileId', async (req, res) => {
     // Check if user has permission to download
     let hasPermission = false;
     
-    if (userId) {
+    if (authUserId) {
       // Get user role to check if admin or moderator
-      const user = await User.findById(userId);
+      const user = await User.findById(authUserId);
       
       if (user && ['admin', 'moderator'].includes(user.role)) {
         // Admin and moderators can download any paper
         hasPermission = true;
-      } else if (file.metadata.userId === userId) {
+      } else if (file.metadata.userId === authUserId) {
         // Owner can download their own paper
         hasPermission = true;
       } else {
         // Check if user is a co-author
         const isCoAuthor = file.metadata.authors && 
                           file.metadata.authors.some(author => 
-                            author.userId === userId
+                            author.userId === authUserId
                           );
         if (isCoAuthor) {
           hasPermission = true;
@@ -346,8 +358,10 @@ router.get('/download/:fileId', async (req, res) => {
     }
 
     if (!hasPermission) {
+      await writeAudit(req, { action: 'paper.download', result: 'denied', targetType: 'Paper', targetId: fileId });
       return res.status(403).json({ message: 'Access denied. You do not have permission to download this paper.' });
     }
+    await writeAudit(req, { action: 'paper.download', result: 'allowed', targetType: 'Paper', targetId: fileId });
 
     // Increment download count
     await mongoose.connection.db.collection('papers.files').updateOne(
@@ -363,13 +377,21 @@ router.get('/download/:fileId', async (req, res) => {
 
     // Create download stream
     const downloadStream = gfs.openDownloadStream(new mongoose.Types.ObjectId(fileId));
-    
     downloadStream.on('error', (error) => {
       res.status(500).json({ message: 'Download failed', error: error.message });
     });
 
-    // Pipe the file to response
-    downloadStream.pipe(res);
+    const encMeta = file.metadata.fileEnc;
+    if (encMeta) {
+      const decipher = createDecryptStream(encMeta, 'FILE_ENCRYPTION_KEY');
+      decipher.on('error', (error) => {
+        res.status(500).json({ message: 'Download failed', error: error.message });
+      });
+      downloadStream.pipe(decipher).pipe(res);
+    } else {
+      // Backward compatible: legacy unencrypted files
+      downloadStream.pipe(res);
+    }
 
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -377,16 +399,13 @@ router.get('/download/:fileId', async (req, res) => {
 });
 
 // Bulk download papers - returns metadata for each file so frontend can download them
-router.post('/bulk-download', async (req, res) => {
+router.post('/bulk-download', requireAuth, async (req, res) => {
   try {
-    const { fileIds, userId } = req.body;
+    const { fileIds } = req.body;
+    const userId = req.user.id;
 
     if (!fileIds || !Array.isArray(fileIds) || fileIds.length === 0) {
       return res.status(400).json({ message: 'No file IDs provided' });
-    }
-
-    if (!userId) {
-      return res.status(400).json({ message: 'User ID is required' });
     }
 
     // Get user role for permission checking
@@ -454,10 +473,10 @@ router.post('/bulk-download', async (req, res) => {
 });
 
 // Preview paper (inline in browser) - view mode only, no download permission check
-router.get('/preview/:fileId', async (req, res) => {
+router.get('/preview/:fileId', requireAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
-    const { userId } = req.query;
+    const userId = req.user.id;
 
     // Find the file
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(fileId) }).toArray();
@@ -466,7 +485,24 @@ router.get('/preview/:fileId', async (req, res) => {
     }
     const file = files[0];
 
-    // No permission check for preview - anyone can view papers in read-only mode
+    // Permission check for preview (same rules as download)
+    let hasPermission = false;
+    const user = await User.findById(userId);
+    if (user && ['admin', 'moderator'].includes(user.role)) {
+      hasPermission = true;
+    } else if (file.metadata.userId === userId) {
+      hasPermission = true;
+    } else {
+      const isCoAuthor = file.metadata.authors &&
+        file.metadata.authors.some(author => author.userId === userId);
+      hasPermission = isCoAuthor;
+    }
+
+    if (!hasPermission) {
+      await writeAudit(req, { action: 'paper.preview', result: 'denied', targetType: 'Paper', targetId: fileId });
+      return res.status(403).json({ message: 'Access denied. You do not have permission to preview this paper.' });
+    }
+    await writeAudit(req, { action: 'paper.preview', result: 'allowed', targetType: 'Paper', targetId: fileId });
 
     // Increment download/preview count when paper is accessed
     await mongoose.connection.db.collection('papers.files').updateOne(
@@ -483,7 +519,16 @@ router.get('/preview/:fileId', async (req, res) => {
     downloadStream.on('error', (error) => {
       res.status(500).json({ message: 'Preview failed', error: error.message });
     });
-    downloadStream.pipe(res);
+    const encMeta = file.metadata.fileEnc;
+    if (encMeta) {
+      const decipher = createDecryptStream(encMeta, 'FILE_ENCRYPTION_KEY');
+      decipher.on('error', (error) => {
+        res.status(500).json({ message: 'Preview failed', error: error.message });
+      });
+      downloadStream.pipe(decipher).pipe(res);
+    } else {
+      downloadStream.pipe(res);
+    }
 
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -491,10 +536,10 @@ router.get('/preview/:fileId', async (req, res) => {
 });
 
 // Delete paper
-router.delete('/:fileId', async (req, res) => {
+router.delete('/:fileId', requireAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
-    const { userId } = req.body;
+    const userId = req.user.id;
 
     // Find the file first to check ownership
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(fileId) }).toArray();
@@ -507,6 +552,7 @@ router.delete('/:fileId', async (req, res) => {
 
     // Check if user owns the file
     if (file.metadata.userId !== userId) {
+      await writeAudit(req, { action: 'paper.delete', result: 'denied', targetType: 'Paper', targetId: fileId });
       return res.status(403).json({ message: 'Access denied' });
     }
 
@@ -514,6 +560,7 @@ router.delete('/:fileId', async (req, res) => {
     await gfs.delete(new mongoose.Types.ObjectId(fileId));
     
     res.json({ message: 'File deleted successfully' });
+    await writeAudit(req, { action: 'paper.deleted', result: 'success', targetType: 'Paper', targetId: fileId });
 
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -521,11 +568,10 @@ router.delete('/:fileId', async (req, res) => {
 });
 
 // Update paper metadata
-router.put('/:fileId', async (req, res) => {
+router.put('/:fileId', requireAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
     const { 
-      userId, 
       title, 
       description, 
       abstract,
@@ -541,6 +587,7 @@ router.put('/:fileId', async (req, res) => {
       references,
       conferenceProceeding
     } = req.body;
+    const userId = req.user.id;
 
     // Find the file first to check ownership
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(fileId) }).toArray();
@@ -559,6 +606,7 @@ router.put('/:fileId', async (req, res) => {
                       );
     
     if (!isOwner && !isCoAuthor) {
+      await writeAudit(req, { action: 'paper.update', result: 'denied', targetType: 'Paper', targetId: fileId });
       return res.status(403).json({ message: 'Access denied' });
     }
 
@@ -590,6 +638,7 @@ router.put('/:fileId', async (req, res) => {
       message: 'File updated successfully',
       fileId: fileId
     });
+    await writeAudit(req, { action: 'paper.updated', result: 'success', targetType: 'Paper', targetId: fileId });
 
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -653,7 +702,7 @@ router.get('/public', async (req, res) => {
 });
 
 // Get all papers (for admin/moderator)
-router.get('/admin/all', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/all', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { search } = req.query;
     let query = {};
@@ -722,7 +771,7 @@ router.get('/get-users-for-author-selection', async (req, res) => {
 });
 
 // Get single paper details
-router.get('/:paperId', async (req, res) => {
+router.get('/:paperId', optionalAuth, async (req, res) => {
   try {
     const { paperId } = req.params;
     
@@ -732,7 +781,22 @@ router.get('/:paperId', async (req, res) => {
       return res.status(404).json({ message: 'Paper not found' });
     }
 
-    const file = files[0];    const paper = {
+    const file = files[0];
+
+    const approvalStatus = file.metadata.approvalStatus || 'approved';
+    if (approvalStatus !== 'approved') {
+      const actorId = req.user?.id;
+      const actorRole = req.user?.role;
+      const isPrivileged = isPrivilegedRole(actorRole);
+      const isOwner = actorId && file.metadata.userId === actorId;
+      const isCoAuthor = actorId && file.metadata.authors &&
+        file.metadata.authors.some(author => author.userId === actorId);
+      if (!isPrivileged && !isOwner && !isCoAuthor) {
+        return res.status(404).json({ message: 'Paper not found' });
+      }
+    }
+
+    const paper = {
       id: file._id,
       filename: file.filename,
       title: file.metadata.title,
@@ -755,7 +819,7 @@ router.get('/:paperId', async (req, res) => {
       userLikes: file.metadata.userLikes || [],
       userDislikes: file.metadata.userDislikes || [],
       comments: file.metadata.paperComments || [],
-      approvalStatus: file.metadata.approvalStatus || 'approved',
+      approvalStatus: approvalStatus,
       approvedBy: file.metadata.approvedBy,
       approvalDate: file.metadata.approvalDate,
       rejectionReason: file.metadata.rejectionReason
@@ -768,14 +832,10 @@ router.get('/:paperId', async (req, res) => {
 });
 
 // Like a paper
-router.post('/:paperId/like', async (req, res) => {
+router.post('/:paperId/like', requireAuth, async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { userId } = req.body;
-    
-    if (!userId) {
-      return res.status(401).json({ message: 'User authentication required' });
-    }
+    const userId = req.user.id;
 
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(paperId) }).toArray();
     
@@ -818,14 +878,10 @@ router.post('/:paperId/like', async (req, res) => {
 });
 
 // Dislike a paper
-router.post('/:paperId/dislike', async (req, res) => {
+router.post('/:paperId/dislike', requireAuth, async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { userId } = req.body;
-    
-    if (!userId) {
-      return res.status(401).json({ message: 'User authentication required' });
-    }
+    const userId = req.user.id;
 
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(paperId) }).toArray();
     
@@ -868,13 +924,15 @@ router.post('/:paperId/dislike', async (req, res) => {
 });
 
 // Add a comment to a paper
-router.post('/:paperId/comment', async (req, res) => {
+router.post('/:paperId/comment', requireAuth, async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { userId, userEmail, content, parentCommentId } = req.body;
+    const { content, parentCommentId } = req.body;
+    const userId = req.user.id;
+    const userEmail = req.userDoc?.email;
     
-    if (!userId || !content) {
-      return res.status(400).json({ message: 'User ID and content are required' });
+    if (!content) {
+      return res.status(400).json({ message: 'Content is required' });
     }
 
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(paperId) }).toArray();
@@ -917,10 +975,10 @@ router.post('/:paperId/comment', async (req, res) => {
 });
 
 // Check download permission - simplified without paper request system
-router.get('/:paperId/download-permission', async (req, res) => {
+router.get('/:paperId/download-permission', requireAuth, async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { userId } = req.query;
+    const userId = req.user.id;
 
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(paperId) }).toArray();
     
@@ -934,29 +992,25 @@ router.get('/:paperId/download-permission', async (req, res) => {
     let canDownload = false;
     let reason = '';
 
-    if (!userId) {
-      reason = 'Please sign in to download papers';
-    } else {
-      // Get user details to check role
-      const user = await User.findById(userId);
+    // Get user details to check role
+    const user = await User.findById(userId);
       
-      if (!user) {
-        reason = 'User not found';
-      } else if (['admin', 'moderator'].includes(user.role)) {
+    if (!user) {
+      reason = 'User not found';
+    } else if (['admin', 'moderator'].includes(user.role)) {
+      canDownload = true;
+      reason = user.role === 'admin' ? 'Admin access' : 'Moderator access';
+    } else if (file.metadata.userId === userId) {
+      canDownload = true;
+      reason = 'Paper owner access';
+    } else {
+      // Check if user is a co-author
+      const isCoAuthor = file.metadata.authors && file.metadata.authors.some(author => author.userId === userId);
+      if (isCoAuthor) {
         canDownload = true;
-        reason = user.role === 'admin' ? 'Admin access' : 'Moderator access';
-      } else if (file.metadata.userId === userId) {
-        canDownload = true;
-        reason = 'Paper owner access';
+        reason = 'Co-author access';
       } else {
-        // Check if user is a co-author
-        const isCoAuthor = file.metadata.authors && file.metadata.authors.some(author => author.userId === userId);
-        if (isCoAuthor) {
-          canDownload = true;
-          reason = 'Co-author access';
-        } else {
-          reason = 'You do not have permission to download this paper. Only the paper owner, co-authors, admins, and moderators can download.';
-        }
+        reason = 'You do not have permission to download this paper. Only the paper owner, co-authors, admins, and moderators can download.';
       }
     }
 
@@ -973,7 +1027,7 @@ router.get('/:paperId/download-permission', async (req, res) => {
 // Admin paper management routes
 
 // Delete paper (admin/moderator access)
-router.delete('/admin/papers/:paperId', requireAdminOrModerator, async (req, res) => {
+router.delete('/admin/papers/:paperId', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { paperId } = req.params;
 
@@ -988,13 +1042,14 @@ router.delete('/admin/papers/:paperId', requireAdminOrModerator, async (req, res
     await gfs.delete(new mongoose.Types.ObjectId(paperId));
 
     res.json({ message: 'Paper deleted successfully' });
+    await writeAudit(req, { action: 'paper.admin_deleted', result: 'success', targetType: 'Paper', targetId: paperId });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
 // Update paper status/metadata (admin/moderator access)
-router.put('/admin/papers/:paperId', requireAdminOrModerator, async (req, res) => {
+router.put('/admin/papers/:paperId', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { paperId } = req.params;
     const { title, description, journal, year, publisher, authors, tags, sdgs, doi } = req.body;
@@ -1062,7 +1117,7 @@ router.post('/track-citation/:paperId', async (req, res) => {
 });
 
 // Get paper statistics for admin dashboard
-router.get('/admin/stats', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/stats', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     // Get all papers
     const papers = await mongoose.connection.db.collection('papers.files').find({}).toArray();
@@ -1170,7 +1225,7 @@ router.get('/admin/stats', requireAdminOrModerator, async (req, res) => {
 });
 
 // Get pending papers for admin/moderator approval
-router.get('/admin/pending-approval', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/pending-approval', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const files = await gfs.find({ 'metadata.approvalStatus': 'pending' }).toArray();
     
@@ -1196,10 +1251,11 @@ router.get('/admin/pending-approval', requireAdminOrModerator, async (req, res) 
 });
 
 // Approve a paper (admin/moderator only)
-router.put('/admin/papers/:paperId/approve', requireAdminOrModerator, async (req, res) => {
+router.put('/admin/papers/:paperId/approve', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { adminId, adminMessage } = req.body;
+    const { adminMessage } = req.body;
+    const adminId = req.user.id;
 
     // Find the paper
     const files = await gfs.find({ _id: new mongoose.Types.ObjectId(paperId) }).toArray();
@@ -1248,16 +1304,18 @@ CCS Research Repository Team
     }
 
     res.json({ message: 'Paper approved successfully', paperId });
+    await writeAudit(req, { action: 'paper.approved', result: 'success', targetType: 'Paper', targetId: paperId, details: { adminMessage } });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
 // Reject a paper (admin/moderator only)
-router.put('/admin/papers/:paperId/reject', requireAdminOrModerator, async (req, res) => {
+router.put('/admin/papers/:paperId/reject', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { paperId } = req.params;
-    const { adminId, reason } = req.body;
+    const { reason } = req.body;
+    const adminId = req.user.id;
 
     if (!reason) {
       return res.status(400).json({ message: 'Rejection reason is required' });
@@ -1308,6 +1366,7 @@ CCS Research Repository Team
     }
 
     res.json({ message: 'Paper rejected successfully', paperId });
+    await writeAudit(req, { action: 'paper.rejected', result: 'success', targetType: 'Paper', targetId: paperId, details: { reason } });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }

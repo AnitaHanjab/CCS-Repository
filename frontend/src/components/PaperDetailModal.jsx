@@ -40,6 +40,15 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
     }
   }, [isOpen, paperId]);
 
+  // Cleanup preview object URL when modal closes
+  useEffect(() => {
+    if (!isOpen && previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+      setPreviewUrl('');
+      setIsPreviewOpen(false);
+    }
+  }, [isOpen, previewUrl]);
+
   const loadPaperDetails = async (id) => {
     setLoading(true);
     setError('');
@@ -169,39 +178,34 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
 
   const handleDownload = async () => {
     if (!downloadPermission?.canDownload) {
-      if (!user) {
-        navigate('/signin');
-      } else {
-        // Open request modal instead of showing alert
-        setIsRequestModalOpen(true);
-      }
-      return;
+      const reason = downloadPermission?.reason || 'Access denied';
+      alert(reason);
+      return; // Keep old button behavior as "preview" permission gate
     }
 
     // Ensure we're using a primitive paperId
     const id = typeof paperId === 'object' && paperId !== null ? paperId.id : paperId;
 
-    try {
-      const response = await paperService.downloadPaper(id, user.id);
-      
-      // Create blob and download
-      const blob = new Blob([response.data], { type: paper.contentType });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = paper.filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-    } catch (error) {
-      alert('Download failed: ' + error.message);
-    }
+    // "Download" button is now a preview button.
+    // Reuse the preview logic below.
+    await handlePreview(id);
   };
 
-  const handlePreview = async () => {
+  const handlePreview = async (explicitId) => {
+    // Toggle close
     if (isPreviewOpen) {
       setIsPreviewOpen(false);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setPreviewUrl('');
+      return;
+    }
+
+    const id = explicitId ?? (typeof paperId === 'object' && paperId !== null ? paperId.id : paperId);
+
+    // Match preview permission rules to the old download button.
+    if (!downloadPermission?.canDownload) {
+      const reason = downloadPermission?.reason || 'Access denied';
+      alert(reason);
       return;
     }
 
@@ -210,10 +214,15 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
       return;
     }
 
-    const id = typeof paperId === 'object' && paperId !== null ? paperId.id : paperId;
-    const url = paperService.getPaperPreviewUrl(id, user?.id);
-    setPreviewUrl(url);
-    setIsPreviewOpen(true);
+    try {
+      setPreviewUrl('');
+      const response = await paperService.previewPaper(id);
+      const url = window.URL.createObjectURL(response.data);
+      setPreviewUrl(url);
+      setIsPreviewOpen(true);
+    } catch (error) {
+      alert('Preview failed: ' + (error.message || error));
+    }
   };
 
   const handleRequestSubmit = async (paperId, reason) => {
@@ -330,7 +339,7 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
                   onClick={handleDownload}
                   disabled={!downloadPermission}
                 >
-                  <FiDownload size={16} /> Download PDF
+                  <FiFileText size={16} /> Preview PDF
                 </button>
                 {downloadPermission && !downloadPermission.canDownload && (
                   <p className="download-message">
@@ -339,7 +348,7 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
                 )}
               </div>
 
-              {paper.contentType === 'application/pdf' && (
+              {paper.contentType === 'application/pdf' && false && (
                 <div className="preview-action-container">
                   <button
                     className="preview-btn"

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { encryptString, decryptString } = require('../utils/encryption');
 
 const userSchema = new mongoose.Schema({
   email: {
@@ -41,5 +42,33 @@ const userSchema = new mongoose.Schema({
 }, {
   timestamps: true
 });
+
+userSchema.pre('save', function (next) {
+  try {
+    if (this.isModified('phoneNumber') && this.phoneNumber) {
+      this.phoneNumber = encryptString(this.phoneNumber, 'FIELD_ENCRYPTION_KEY');
+    }
+    if (this.isModified('studentId') && this.studentId) {
+      this.studentId = encryptString(this.studentId, 'FIELD_ENCRYPTION_KEY');
+    }
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+userSchema.methods.toSafeClient = function () {
+  return {
+    id: this._id,
+    email: this.email,
+    role: this.role,
+    status: this.status,
+    firstName: this.firstName,
+    lastName: this.lastName,
+    phoneNumber: decryptString(this.phoneNumber, 'FIELD_ENCRYPTION_KEY'),
+    department: this.department,
+    studentId: decryptString(this.studentId, 'FIELD_ENCRYPTION_KEY')
+  };
+};
 
 module.exports = mongoose.model('User', userSchema);

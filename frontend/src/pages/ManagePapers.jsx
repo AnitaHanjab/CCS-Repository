@@ -16,6 +16,9 @@ const ManagePapers = () => {
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [selectedPapersForDownload, setSelectedPapersForDownload] = useState([]); // For bulk download
   const [downloading, setDownloading] = useState(false); // For download progress
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState(null);
   const [title, setTitle] = useState('');
   const [abstract, setAbstract] = useState(''); // Changed from description to abstract
   const [journal, setJournal] = useState('');
@@ -767,22 +770,31 @@ const ManagePapers = () => {
     }
   };
 
-  const handleDownload = async (paper) => {
+  const closePreviewModal = () => {
+    setIsPreviewOpen(false);
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+    }
+    setPreviewUrl(null);
+  };
+
+  const handlePreview = async (paper) => {
     try {
-      const response = await paperService.downloadPaper(paper.id, userId);
-      
-      // Create blob and download
-      const blob = new Blob([response.data], { type: paper.contentType });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = paper.filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
+      if (!paper?.id) return;
+
+      setPreviewLoading(true);
+
+      // Revoke any previous preview URL to avoid memory leaks
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+
+      const response = await paperService.previewPaper(paper.id);
+      const url = window.URL.createObjectURL(response.data);
+      setPreviewUrl(url);
+      setIsPreviewOpen(true);
     } catch (error) {
-      setMessage('Download failed: ' + error.message);
+      setMessage('Preview failed: ' + (error.message || error));
+    } finally {
+      setPreviewLoading(false);
     }
   };
 
@@ -1128,11 +1140,11 @@ const ManagePapers = () => {
                         <td className="actions-cell">
                           {paper.approvalStatus !== 'pending' && (
                             <button
-                              onClick={() => handleDownload(paper)}
-                              className="action-button download-button"
-                              title="Download Paper"
+                          onClick={() => handlePreview(paper)}
+                              className="action-button preview-button"
+                              title="Preview Paper"
                             >
-                              <i className="fas fa-download"></i>
+                              <i className="fas fa-file-pdf"></i>
                             </button>
                           )}
                           {/* Edit button is available for both owners and co-authors */}
@@ -2100,6 +2112,29 @@ const ManagePapers = () => {
                     </button>
                   </div>
                 </form>
+              </div>
+            </div>
+          )}
+
+          {/* Preview Modal */}
+          {isPreviewOpen && (
+            <div className="modal-overlay">
+              <div className="modal-container" style={{ maxWidth: '1100px' }}>
+                <div className="modal-header">
+                  <h2>Research Paper Preview</h2>
+                  <button className="close-button" onClick={closePreviewModal}>×</button>
+                </div>
+                <div style={{ padding: '10px 20px' }}>
+                  {previewLoading ? (
+                    <div>Loading preview...</div>
+                  ) : (
+                    <iframe
+                      title="Research Paper Preview"
+                      src={previewUrl || undefined}
+                      style={{ width: '100%', height: '70vh', border: 0 }}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           )}

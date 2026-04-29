@@ -1,6 +1,10 @@
 const express = require('express');
 const User = require('../models/User');
 const nodemailer = require('nodemailer');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { requireAuth, requireRole } = require('../middleware/auth');
+const { writeAudit } = require('../utils/audit');
 const router = express.Router();
 
 // In-memory storage for OTPs (expires after 10 minutes)
@@ -192,10 +196,12 @@ router.post('/register', async (req, res) => {
       return res.status(400).json({ message: 'User already exists' });
     }
 
+    const hashedPassword = await bcrypt.hash(password, 12);
+
     // Create new user with default 'user' role and 'pending' status
     const user = new User({ 
       email, 
-      password,
+      password: hashedPassword,
       firstName,
       lastName,
       phoneNumber,
@@ -205,6 +211,7 @@ router.post('/register', async (req, res) => {
       status: 'pending' // Require admin approval
     });
     await user.save();
+    await writeAudit(req, { action: 'user.registered', result: 'success', targetType: 'User', targetId: user._id.toString() });
 
     // Clean up OTP data after successful registration
     otpStorage.delete(email);
@@ -250,65 +257,83 @@ router.post('/login', async (req, res) => {
     // Find user by email
     const user = await User.findOne({ email });
     if (!user) {
+      await writeAudit(req, { action: 'auth.login', result: 'failure', details: { email, reason: 'user_not_found' } });
       return res.status(400).json({ message: 'Invalid credentials' });
     }
 
-    // Check password (no hashing as requested)
-    if (user.password !== password) {
+    const stored = user.password || '';
+    const isBcryptHash = typeof stored === 'string' && stored.startsWith('$2');
+
+    let passwordOk = false;
+    if (isBcryptHash) {
+      passwordOk = await bcrypt.compare(password, stored);
+    } else {
+      // Backward compatibility for legacy plaintext passwords
+      passwordOk = stored === password;
+      if (passwordOk) {
+        user.password = await bcrypt.hash(password, 12);
+        await user.save();
+      }
+    }
+
+    if (!passwordOk) {
+      await writeAudit(req, { action: 'auth.login', result: 'failure', targetType: 'User', targetId: user._id.toString(), details: { email, reason: 'bad_password' } });
       return res.status(400).json({ message: 'Invalid credentials' });
     }
 
     // Check if user account is approved (unless admin or moderator)
     if (!['admin', 'moderator'].includes(user.role) && user.status !== 'approved') {
+      await writeAudit(req, { action: 'auth.login', result: 'denied', targetType: 'User', targetId: user._id.toString(), details: { email, reason: 'not_approved', status: user.status } });
       return res.status(403).json({ 
         message: 'Your account is pending approval. Please wait for an administrator to approve your account.',
         status: user.status
       });
     }
 
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      return res.status(500).json({ message: 'Server misconfigured (JWT secret missing)' });
+    }
+
+    const token = jwt.sign(
+      { role: user.role, status: user.status },
+      secret,
+      { subject: user._id.toString(), expiresIn: '8h' }
+    );
+
+    const safeUser = user.toSafeClient ? user.toSafeClient() : {
+      id: user._id,
+      email: user.email,
+      role: user.role,
+      status: user.status,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      phoneNumber: user.phoneNumber,
+      department: user.department,
+      studentId: user.studentId
+    };
+
+    await writeAudit(req, { action: 'auth.login', result: 'success', targetType: 'User', targetId: user._id.toString() });
     res.status(200).json({
       message: 'Login successful',
-      user: { 
-        id: user._id, 
-        email: user.email, 
-        role: user.role, 
-        status: user.status,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        phoneNumber: user.phoneNumber,
-        department: user.department
-      }
+      token,
+      user: safeUser
     });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
-// Admin routes for user management
-// Middleware to check if user is admin or moderator (admin/moderator access)
-const requireAdminOrModerator = async (req, res, next) => {
-  // In a real app, you'd get this from JWT token or session
-  // For now, we'll assume frontend sends user role in headers
-  const userRole = req.headers['user-role'];
-  if (!userRole || !['admin', 'moderator'].includes(userRole)) {
-    return res.status(403).json({ message: 'Access denied. Admin or moderator privileges required.' });
-  }
-  next();
-};
-
-// Middleware to check if user is admin only (admin-only access)
-const requireAdminOnly = async (req, res, next) => {
-  const userRole = req.headers['user-role'];
-  if (!userRole || userRole !== 'admin') {
-    return res.status(403).json({ message: 'Access denied. Admin privileges required.' });
-  }
-  next();
-};
+router.get('/me', requireAuth, async (req, res) => {
+  res.json({
+    user: req.userDoc.toSafeClient ? req.userDoc.toSafeClient() : req.userDoc
+  });
+});
 
 // Get all users (admin/moderator access)
-router.get('/admin/users', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/users', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
-    const users = await User.find({}, { password: 0 }).sort({ createdAt: -1 });
+    const users = await User.find({}, { password: 0, phoneNumber: 0, studentId: 0 }).sort({ createdAt: -1 });
     res.json(users);
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
@@ -316,7 +341,7 @@ router.get('/admin/users', requireAdminOrModerator, async (req, res) => {
 });
 
 // Update user role (admin only - can only promote users to moderator, not admin)
-router.put('/admin/users/:userId/role', requireAdminOnly, async (req, res) => {
+router.put('/admin/users/:userId/role', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const { userId } = req.params;
     const { role } = req.body;
@@ -345,13 +370,14 @@ router.put('/admin/users/:userId/role', requireAdminOnly, async (req, res) => {
     }
 
     res.json({ message: 'User role updated successfully', user });
+    await writeAudit(req, { action: 'user.role_changed', result: 'success', targetType: 'User', targetId: userId, details: { role } });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
 // Delete user (admin only)
-router.delete('/admin/users/:userId', requireAdminOnly, async (req, res) => {
+router.delete('/admin/users/:userId', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const { userId } = req.params;
 
@@ -362,13 +388,14 @@ router.delete('/admin/users/:userId', requireAdminOnly, async (req, res) => {
     }
 
     res.json({ message: 'User deleted successfully' });
+    await writeAudit(req, { action: 'user.deleted', result: 'success', targetType: 'User', targetId: userId });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
 // Get user statistics (admin/moderator access)
-router.get('/admin/stats', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/stats', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const totalUsers = await User.countDocuments();
     const adminUsers = await User.countDocuments({ role: 'admin' });
@@ -398,7 +425,7 @@ router.get('/admin/stats', requireAdminOrModerator, async (req, res) => {
 });
 
 // Get pending users (admin/moderator access)
-router.get('/admin/users/pending', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/users/pending', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const pendingUsers = await User.find({ status: 'pending' }, { password: 0 })
       .sort({ createdAt: -1 });
@@ -409,7 +436,7 @@ router.get('/admin/users/pending', requireAdminOrModerator, async (req, res) => 
 });
 
 // Approve/reject user (admin/moderator access)
-router.put('/admin/users/:userId/status', requireAdminOrModerator, async (req, res) => {
+router.put('/admin/users/:userId/status', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { userId } = req.params;
     const { status } = req.body;
@@ -477,6 +504,7 @@ router.put('/admin/users/:userId/status', requireAdminOrModerator, async (req, r
     }
 
     res.json({ message: `User ${status} successfully`, user });
+    await writeAudit(req, { action: 'user.status_changed', result: 'success', targetType: 'User', targetId: userId, details: { status } });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
   }

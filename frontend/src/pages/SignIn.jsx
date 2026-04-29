@@ -38,6 +38,9 @@ const SignIn = () => {
       
       // Store user data in localStorage
       localStorage.setItem('user', JSON.stringify(response.user));
+      if (response.token) {
+        localStorage.setItem('token', response.token);
+      }
       
       // Redirect based on user role
       if (response.user.role === 'admin') {

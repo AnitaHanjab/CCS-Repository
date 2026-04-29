@@ -12,6 +12,13 @@ dns.setServers(['8.8.8.8', '1.1.1.1']); // avoid local resolver ECONNREFUSED for
 const app = express();
 const port = process.env.PORT || 3000;
 
+const requiredSecrets = ['JWT_SECRET', 'FIELD_ENCRYPTION_KEY', 'FILE_ENCRYPTION_KEY'];
+const missingSecrets = requiredSecrets.filter((k) => !process.env[k]);
+if (missingSecrets.length > 0) {
+  console.warn(`Missing required secrets: ${missingSecrets.join(', ')}`);
+  console.warn('Some security features will not work until these are set.');
+}
+
 // Middleware
 const corsOptions = {
   origin: [

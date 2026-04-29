@@ -5,15 +5,9 @@ const PaperRequest = require('../models/PaperRequest');
 const User = require('../models/User');
 const emailService = require('../services/emailService');
 const { GridFSBucket } = require('mongodb');
-
-// Middleware to check if user is admin or moderator
-const requireAdminOrModerator = async (req, res, next) => {
-  const userRole = req.headers['user-role'];
-  if (!userRole || !['admin', 'moderator'].includes(userRole)) {
-    return res.status(403).json({ message: 'Access denied. Admin or moderator privileges required.' });
-  }
-  next();
-};
+const { requireAuth, requireRole } = require('../middleware/auth');
+const { decryptBuffer } = require('../utils/encryption');
+const { writeAudit } = require('../utils/audit');
 
 // Initialize GridFS
 let gfs;
@@ -24,11 +18,12 @@ mongoose.connection.once('open', () => {
 });
 
 // Create a paper request
-router.post('/request', async (req, res) => {
+router.post('/request', requireAuth, async (req, res) => {
   try {
-    const { paperId, userId, reason, paperTitle } = req.body;
+    const { paperId, reason, paperTitle } = req.body;
+    const userId = req.user.id;
     
-    if (!paperId || !userId || !reason || !paperTitle) {
+    if (!paperId || !reason || !paperTitle) {
       return res.status(400).json({ message: 'All fields are required' });
     }
     
@@ -55,6 +50,13 @@ router.post('/request', async (req, res) => {
     });
     
     await newRequest.save();
+    await writeAudit(req, {
+      action: 'paper_request.created',
+      result: 'success',
+      targetType: 'PaperRequest',
+      targetId: newRequest._id.toString(),
+      details: { paperId: paperId.toString() }
+    });
     
     res.status(201).json({ 
       message: 'Paper request submitted successfully',
@@ -66,7 +68,7 @@ router.post('/request', async (req, res) => {
 });
 
 // Get all paper requests (admin/moderator access)
-router.get('/admin/requests', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/requests', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const requests = await PaperRequest.find()
       .sort({ createdAt: -1 })
@@ -79,7 +81,7 @@ router.get('/admin/requests', requireAdminOrModerator, async (req, res) => {
 });
 
 // Get pending paper requests (admin/moderator access)
-router.get('/admin/requests/pending', requireAdminOrModerator, async (req, res) => {
+router.get('/admin/requests/pending', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const pendingRequests = await PaperRequest.find({ status: 'pending' })
       .sort({ createdAt: -1 })
@@ -92,10 +94,11 @@ router.get('/admin/requests/pending', requireAdminOrModerator, async (req, res) 
 });
 
 // Process a paper request (admin/moderator access)
-router.put('/admin/requests/:requestId', requireAdminOrModerator, async (req, res) => {
+router.put('/admin/requests/:requestId', requireAuth, requireRole('admin', 'moderator'), async (req, res) => {
   try {
     const { requestId } = req.params;
-    const { status, adminId, adminMessage } = req.body;
+    const { status, adminMessage } = req.body;
+    const adminId = req.user.id;
     
     if (!['approved', 'rejected'].includes(status)) {
       return res.status(400).json({ message: 'Invalid status' });
@@ -114,6 +117,13 @@ router.put('/admin/requests/:requestId', requireAdminOrModerator, async (req, re
     if (adminMessage) request.adminMessage = adminMessage;
     
     await request.save();
+    await writeAudit(req, {
+      action: 'paper_request.processed',
+      result: 'success',
+      targetType: 'PaperRequest',
+      targetId: requestId,
+      details: { status, paperId: request.paperId.toString() }
+    });
     
     // Get user email for notifications
     const user = await User.findById(request.userId);
@@ -163,7 +173,10 @@ router.put('/admin/requests/:requestId', requireAdminOrModerator, async (req, re
       
       downloadStream.on('end', async () => {
         try {
-          const paperContent = Buffer.concat(chunks);
+          const encryptedContent = Buffer.concat(chunks);
+          const paperContent = file.metadata.fileEnc
+            ? decryptBuffer(encryptedContent, file.metadata.fileEnc, 'FILE_ENCRYPTION_KEY')
+            : encryptedContent;
           
           // Send email with attachment
           await emailService.sendPaperAccessEmail(
@@ -195,9 +208,12 @@ router.put('/admin/requests/:requestId', requireAdminOrModerator, async (req, re
 });
 
 // Get user's paper requests
-router.get('/user/:userId/requests', async (req, res) => {
+router.get('/user/:userId/requests', requireAuth, async (req, res) => {
   try {
     const { userId } = req.params;
+    if (userId !== req.user.id && !['admin', 'moderator'].includes(req.user.role)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
     
     const requests = await PaperRequest.find({ userId })
       .sort({ createdAt: -1 });

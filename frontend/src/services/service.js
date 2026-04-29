@@ -18,19 +18,30 @@ const api = axios.create({
   },
 });
 
-// Add interceptor to include user role in headers
-api.interceptors.request.use((config) => {
-  const user = localStorage.getItem('user');
-  if (user) {
-    try {
-      const parsedUser = JSON.parse(user);
-      if (parsedUser.role) {
-        config.headers['user-role'] = parsedUser.role;
-      }
-    } catch (error) {
-      console.error('Error parsing user data for headers:', error);
-    }
+const getAuthToken = () => {
+  const token = localStorage.getItem('token');
+  if (!token) return null;
+  return token;
+};
+
+const getCurrentUser = () => {
+  try {
+    const raw = localStorage.getItem('user');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
   }
+};
+
+const getCurrentUserId = () => {
+  const user = getCurrentUser();
+  return user?.id || user?._id || null;
+};
+
+// Add interceptor to include auth token
+api.interceptors.request.use((config) => {
+  const token = getAuthToken();
+  if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
 
@@ -103,23 +114,32 @@ export const authService = {
       notifySuccess('Logged out successfully!');
       // Clear localStorage
       localStorage.removeItem('user');
+      localStorage.removeItem('token');
       return response.data;
     } catch (error) {
       const errorMsg = error.response?.data?.message || 'Logout failed';
       notifyError(errorMsg);
       throw error.response?.data || { message: errorMsg };
     }
-  }
+  },
+
+  me: async () => {
+    try {
+      const response = await api.get('/auth/me');
+      return response.data;
+    } catch (error) {
+      throw error.response?.data || { message: 'Failed to fetch current user' };
+    }
+  },
 };
 
 // Paper management services
 export const paperService = {
   // Upload paper
-  upload: async (file, userId, title, description, additionalData = {}) => {
+  upload: async (file, _userId, title, description, additionalData = {}) => {
     try {
       const formData = new FormData();
       formData.append('paper', file);
-      formData.append('userId', userId);
       if (title) formData.append('title', title);
       if (description) formData.append('description', description);
       
@@ -147,7 +167,7 @@ export const paperService = {
   },
 
   // Upload multiple papers
-  uploadMultiple: async (files, userId, title, description, additionalData = {}) => {
+  uploadMultiple: async (files, _userId, title, description, additionalData = {}) => {
     try {
       const formData = new FormData();
       
@@ -156,7 +176,6 @@ export const paperService = {
         formData.append('papers', files[i]);
       }
       
-      formData.append('userId', userId);
       if (title) formData.append('title', title);
       if (description) formData.append('description', description);
       
@@ -369,7 +388,8 @@ export const paperService = {
   // Get user's papers
   getUserPapers: async (userId) => {
     try {
-      const response = await api.get(`/papers/user/${userId}`);
+      const id = userId || getCurrentUserId();
+      const response = await api.get(`/papers/user/${id}`);
       return response.data;
     } catch (error) {
       throw error.response?.data || { message: 'Failed to fetch papers' };
@@ -377,9 +397,9 @@ export const paperService = {
   },
 
   // Download paper
-  downloadPaper: async (fileId, userId) => {
+  downloadPaper: async (fileId) => {
     try {
-      const response = await api.get(`/papers/download/${fileId}?userId=${userId}`, {
+      const response = await api.get(`/papers/download/${fileId}`, {
         responseType: 'blob',
       });
       return response;
@@ -389,9 +409,9 @@ export const paperService = {
   },
 
   // Preview paper (inline viewing)
-  previewPaper: async (fileId, userId) => {
+  previewPaper: async (fileId) => {
     try {
-      const response = await api.get(`/papers/preview/${fileId}?userId=${userId}`, {
+      const response = await api.get(`/papers/preview/${fileId}`, {
         responseType: 'blob',
       });
       return response;
@@ -401,11 +421,10 @@ export const paperService = {
   },
 
   // Bulk download - get download info for multiple files
-  bulkDownloadInfo: async (fileIds, userId) => {
+  bulkDownloadInfo: async (fileIds) => {
     try {
       const response = await api.post('/papers/bulk-download', {
-        fileIds,
-        userId
+        fileIds
       });
       return response.data;
     } catch (error) {
@@ -417,7 +436,7 @@ export const paperService = {
   downloadMultiple: async (fileIds, userId) => {
     try {
       // First get download info to check permissions
-      const downloadInfo = await paperService.bulkDownloadInfo(fileIds, userId);
+      const downloadInfo = await paperService.bulkDownloadInfo(fileIds);
       
       if (downloadInfo.downloadableFiles.length === 0) {
         notifyWarning('No files available for download');
@@ -426,7 +445,7 @@ export const paperService = {
 
       // Download each file sequentially
       for (const file of downloadInfo.downloadableFiles) {
-        const response = await api.get(`/papers/download/${file.fileId}?userId=${userId}`, {
+        const response = await api.get(`/papers/download/${file.fileId}`, {
           responseType: 'blob',
         });
         
@@ -458,16 +477,14 @@ export const paperService = {
   },
 
   // Get preview URL for paper
-  getPaperPreviewUrl: (fileId, userId) => {
-    return `${baseURL}/papers/preview/${fileId}?userId=${userId}`;
+  getPaperPreviewUrl: (fileId) => {
+    return `${baseURL}/papers/preview/${fileId}`;
   },
 
   // Delete paper
-  deletePaper: async (fileId, userId) => {
+  deletePaper: async (fileId) => {
     try {
-      const response = await api.delete(`/papers/${fileId}`, {
-        data: { userId }
-      });
+      const response = await api.delete(`/papers/${fileId}`);
       notifySuccess('Paper deleted successfully!');
       return response.data;
     } catch (error) {
@@ -506,11 +523,9 @@ export const paperService = {
   },
 
   // Check download permission
-  checkDownloadPermission: async (paperId, userId) => {
+  checkDownloadPermission: async (paperId) => {
     try {
-      const response = await api.get(`/papers/${paperId}/download-permission`, {
-        params: { userId }
-      });
+      const response = await api.get(`/papers/${paperId}/download-permission`);
       return response.data;
     } catch (error) {
       throw error.response?.data || { message: 'Failed to check download permission' };
@@ -518,11 +533,10 @@ export const paperService = {
   },
 
   // Request paper access
-  requestPaperAccess: async (paperId, userId, reason, paperTitle) => {
+  requestPaperAccess: async (paperId, _userId, reason, paperTitle) => {
     try {
       const response = await api.post('/paper-requests/request', {
         paperId,
-        userId,
         reason,
         paperTitle
       });
@@ -538,7 +552,8 @@ export const paperService = {
   // Get user's paper requests
   getUserPaperRequests: async (userId) => {
     try {
-      const response = await api.get(`/paper-requests/user/${userId}/requests`);
+      const id = userId || getCurrentUserId();
+      const response = await api.get(`/paper-requests/user/${id}/requests`);
       return response.data;
     } catch (error) {
       throw error.response?.data || { message: 'Failed to get paper requests' };
@@ -580,9 +595,9 @@ export const paperService = {
   },
 
   // Like paper
-  likePaper: async (paperId, userId) => {
+  likePaper: async (paperId) => {
     try {
-      const response = await api.post(`/papers/${paperId}/like`, { userId });
+      const response = await api.post(`/papers/${paperId}/like`, {});
       notifySuccess('Paper liked!');
       return response.data;
     } catch (error) {
@@ -593,9 +608,9 @@ export const paperService = {
   },
 
   // Dislike paper
-  dislikePaper: async (paperId, userId) => {
+  dislikePaper: async (paperId) => {
     try {
-      const response = await api.post(`/papers/${paperId}/dislike`, { userId });
+      const response = await api.post(`/papers/${paperId}/dislike`, {});
       notifySuccess('Paper disliked!');
       return response.data;
     } catch (error) {
@@ -606,11 +621,9 @@ export const paperService = {
   },
 
   // Add comment
-  addComment: async (paperId, userId, userEmail, content, parentCommentId = null) => {
+  addComment: async (paperId, _userId, _userEmail, content, parentCommentId = null) => {
     try {
       const response = await api.post(`/papers/${paperId}/comment`, {
-        userId,
-        userEmail,
         content,
         parentCommentId
       });
@@ -624,11 +637,10 @@ export const paperService = {
   },
 
   // Update paper (for users)
-  updatePaper: async (paperId, userId, paperData) => {
+  updatePaper: async (paperId, _userId, paperData) => {
     try {
       // Ensure all fields are correctly formatted
       const formattedData = {
-        userId,
         title: paperData.title,
         description: paperData.abstract, // Map abstract to description for backend compatibility
         abstract: paperData.abstract,
@@ -713,10 +725,9 @@ export const paperService = {
   },
 
   // Approve a paper (admin/moderator only)
-  approvePaper: async (paperId, adminId, adminMessage = '') => {
+  approvePaper: async (paperId, _adminId, adminMessage = '') => {
     try {
       const response = await api.put(`/papers/admin/papers/${paperId}/approve`, {
-        adminId,
         adminMessage
       });
       notifySuccess('Paper approved successfully!');
@@ -729,10 +740,9 @@ export const paperService = {
   },
 
   // Reject a paper (admin/moderator only)
-  rejectPaper: async (paperId, adminId, reason) => {
+  rejectPaper: async (paperId, _adminId, reason) => {
     try {
       const response = await api.put(`/papers/admin/papers/${paperId}/reject`, {
-        adminId,
         reason
       });
       notifySuccess('Paper rejected successfully!');
