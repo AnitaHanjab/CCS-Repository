@@ -73,6 +73,32 @@ export const authService = {
     }
   },
 
+  // Request password reset link
+  requestPasswordReset: async (email) => {
+    try {
+      const response = await api.post('/auth/request-password-reset', { email });
+      notifyInfo(response.data?.message || 'If the email exists, a reset link has been sent.');
+      return response.data;
+    } catch (error) {
+      const errorMsg = error.response?.data?.message || 'Failed to send password reset link';
+      notifyError(errorMsg);
+      throw error.response?.data || { message: errorMsg };
+    }
+  },
+
+  // Reset password using token from URL
+  resetPassword: async (token, newPassword) => {
+    try {
+      const response = await api.post(`/auth/reset-password/${token}`, { newPassword });
+      notifySuccess(response.data?.message || 'Password reset successful!');
+      return response.data;
+    } catch (error) {
+      const errorMsg = error.response?.data?.message || 'Password reset failed';
+      notifyError(errorMsg);
+      throw error.response?.data || { message: errorMsg };
+    }
+  },
+
   // Register/Sign up
   register: async (email, password, firstName, lastName, phoneNumber, department, studentId) => {
     try {

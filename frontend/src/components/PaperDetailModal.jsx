@@ -4,7 +4,6 @@ import { paperService } from '../services/service';
 import { getSDGFullText } from '../utils/sdgUtils';
 import './PaperDetailModal.css';
 import { 
-  FiDownload,
   FiCalendar,
   FiFileText,
   FiLink,
@@ -14,7 +13,6 @@ import {
   FiMessageCircle,
   FiX,
   FiCornerDownLeft,
-  FiLock
 } from 'react-icons/fi';
 
 const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
@@ -27,7 +25,6 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
   const [replyContent, setReplyContent] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [interactionLoading, setInteractionLoading] = useState(false);
-  const [downloadPermission, setDownloadPermission] = useState(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [previewUrl, setPreviewUrl] = useState('');
 
@@ -36,7 +33,6 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
       // Ensure paperId is a primitive value, not an object
       const id = typeof paperId === 'object' && paperId !== null ? paperId.id : paperId;
       loadPaperDetails(id);
-      checkDownloadPermission(id);
     }
   }, [isOpen, paperId]);
 
@@ -59,15 +55,6 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
       setError('Failed to load paper details: ' + error.message);
     } finally {
       setLoading(false);
-    }
-  };
-
-  const checkDownloadPermission = async (id) => {
-    try {
-      const permission = await paperService.checkDownloadPermission(id, user?.id);
-      setDownloadPermission(permission);
-    } catch (error) {
-      console.error('Failed to check download permission:', error);
     }
   };
 
@@ -177,17 +164,12 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
   };
 
   const handleDownload = async () => {
-    if (!downloadPermission?.canDownload) {
-      const reason = downloadPermission?.reason || 'Access denied';
-      alert(reason);
-      return; // Keep old button behavior as "preview" permission gate
+    if (!user) {
+      navigate('/signin');
+      return;
     }
 
-    // Ensure we're using a primitive paperId
     const id = typeof paperId === 'object' && paperId !== null ? paperId.id : paperId;
-
-    // "Download" button is now a preview button.
-    // Reuse the preview logic below.
     await handlePreview(id);
   };
 
@@ -201,13 +183,6 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
     }
 
     const id = explicitId ?? (typeof paperId === 'object' && paperId !== null ? paperId.id : paperId);
-
-    // Match preview permission rules to the old download button.
-    if (!downloadPermission?.canDownload) {
-      const reason = downloadPermission?.reason || 'Access denied';
-      alert(reason);
-      return;
-    }
 
     if (!user) {
       navigate('/signin');
@@ -337,15 +312,10 @@ const PaperDetailModal = ({ paperId, isOpen, onClose, user }) => {
                 <button 
                   className="download-btn"
                   onClick={handleDownload}
-                  disabled={!downloadPermission}
+                  disabled={false}
                 >
                   <FiFileText size={16} /> Preview PDF
                 </button>
-                {downloadPermission && !downloadPermission.canDownload && (
-                  <p className="download-message">
-                    <FiLock size={14} /> {downloadPermission.reason}
-                  </p>
-                )}
               </div>
 
               {paper.contentType === 'application/pdf' && false && (

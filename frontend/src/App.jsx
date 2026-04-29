@@ -5,6 +5,8 @@ import 'react-toastify/dist/ReactToastify.css';
 import Homepage from './pages/Homepage';
 import SignIn from './pages/SignIn';
 import Register from './pages/Register';
+import ForgotPassword from './pages/ForgotPassword';
+import ResetPassword from './pages/ResetPassword';
 import ManagePapers from './pages/ManagePapers';
 import AdminDashboard from './pages/admin/AdminDashboard';
 import AdminManagePapers from './pages/admin/AdminManagePapers';
@@ -22,6 +24,8 @@ function App() {
           <Route path="/" element={<Homepage />} />
           <Route path="/signin" element={<SignIn />} />
           <Route path="/register" element={<Register />} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
+          <Route path="/reset-password/:token" element={<ResetPassword />} />
           
           {/* User Routes */}
           <Route path="/manage-papers" element={<ManagePapers />} />

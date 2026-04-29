@@ -120,6 +120,11 @@ const SignIn = () => {
             Don't have an account? 
             <Link to="/register" className="register-link"> Create one here</Link>
           </p>
+          <p style={{ marginTop: '12px' }}>
+            <Link to="/forgot-password" className="forgot-password">
+              Forgot password?
+            </Link>
+          </p>
         </div>
 
         <div className="back-to-home">

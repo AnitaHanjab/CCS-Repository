@@ -3,6 +3,7 @@ const User = require('../models/User');
 const nodemailer = require('nodemailer');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { writeAudit } = require('../utils/audit');
 const router = express.Router();
@@ -157,6 +158,112 @@ router.post('/verify-otp', async (req, res) => {
   } catch (error) {
     console.error('Verify OTP error:', error);
     res.status(500).json({ message: 'Server error during OTP verification' });
+  }
+});
+
+// Request password reset (send reset email)
+router.post('/request-password-reset', async (req, res) => {
+  try {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ message: 'Email is required' });
+    }
+
+    // Always return the same message to prevent account enumeration.
+    const responseMessage = 'If the email exists, a password reset link has been sent.';
+
+    const user = await User.findOne({ email });
+    if (!user) {
+      return res.status(200).json({ message: responseMessage });
+    }
+
+    const resetToken = crypto.randomBytes(32).toString('hex'); // raw token
+    const resetTokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
+
+    user.passwordResetTokenHash = resetTokenHash;
+    user.passwordResetExpiresAt = new Date(expiresAt);
+    await user.save();
+
+    // Prefer the origin from the frontend request so links work even if Vite picks a different port.
+    const origin = req.get('origin');
+    const frontendBase =
+      (origin && (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) ? origin : null) ||
+      process.env.FRONTEND_URL ||
+      `http://localhost:${process.env.FRONTEND_PORT || 5174}`;
+
+    const resetUrl = `${frontendBase}/reset-password/${resetToken}`;
+
+    await transporter.sendMail({
+      from: process.env.GMAIL,
+      to: user.email,
+      subject: 'CCS Research Repository - Password Reset',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+          <h2 style="color: #800000;">Reset your password</h2>
+          <p>Hello,</p>
+          <p>You requested a password reset for your CCS Research Repository account.</p>
+          <p style="margin: 20px 0;">
+            <a href="${resetUrl}" style="background:#800000;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block;">
+              Reset Password
+            </a>
+          </p>
+          <p>This link expires in 15 minutes.</p>
+          <p>If you did not request a reset, you can ignore this email.</p>
+        </div>
+      `
+    });
+
+    res.status(200).json({ message: responseMessage });
+  } catch (error) {
+    console.error('Request password reset error:', error);
+    // Do not leak details; return generic response.
+    res.status(200).json({ message: 'If the email exists, a password reset link has been sent.' });
+  }
+});
+
+// Perform password reset (token in URL)
+router.post('/reset-password/:token', async (req, res) => {
+  try {
+    const { token } = req.params;
+    const { newPassword } = req.body;
+
+    if (!token || !newPassword) {
+      return res.status(400).json({ message: 'Token and newPassword are required' });
+    }
+
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters long' });
+    }
+
+    const resetTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+
+    const user = await User.findOne({
+      passwordResetTokenHash: resetTokenHash,
+      passwordResetExpiresAt: { $gt: new Date() }
+    });
+
+    if (!user) {
+      return res.status(400).json({ message: 'Reset token is invalid or expired' });
+    }
+
+    user.password = await bcrypt.hash(newPassword, 12);
+    user.passwordResetTokenHash = null;
+    user.passwordResetExpiresAt = null;
+    await user.save();
+
+    await writeAudit(req, {
+      action: 'auth.password_reset',
+      result: 'success',
+      targetType: 'User',
+      targetId: user._id.toString()
+    });
+
+    res.status(200).json({ message: 'Password reset successful. Please sign in.' });
+  } catch (error) {
+    console.error('Reset password error:', error);
+    res.status(500).json({ message: 'Failed to reset password. Please try again.' });
   }
 });
 

@@ -8,6 +8,7 @@ const PaperRequest = require('../models/PaperRequest');
 const { requireAuth, optionalAuth, requireRole } = require('../middleware/auth');
 const { encryptBuffer, createDecryptStream } = require('../utils/encryption');
 const { writeAudit } = require('../utils/audit');
+const emailService = require('../services/emailService');
 const { validateResearchPaper } = require('../utils/paperValidation');
 const router = express.Router();
 
@@ -485,23 +486,27 @@ router.get('/preview/:fileId', requireAuth, async (req, res) => {
     }
     const file = files[0];
 
-    // Permission check for preview (same rules as download)
-    let hasPermission = false;
-    const user = await User.findById(userId);
-    if (user && ['admin', 'moderator'].includes(user.role)) {
-      hasPermission = true;
-    } else if (file.metadata.userId === userId) {
-      hasPermission = true;
-    } else {
-      const isCoAuthor = file.metadata.authors &&
-        file.metadata.authors.some(author => author.userId === userId);
-      hasPermission = isCoAuthor;
+    // Preview policy:
+    // - Authenticated users can preview APPROVED papers from anyone (no ownership permission required).
+    // - Non-approved papers are restricted to admin/moderator, owner, or co-author.
+    const approvalStatus = file.metadata.approvalStatus || 'approved';
+
+    let canPreview = approvalStatus === 'approved';
+
+    if (!canPreview) {
+      const user = await User.findById(userId);
+      const isPrivileged = user && ['admin', 'moderator'].includes(user.role);
+      const isOwner = file.metadata.userId === userId;
+      const isCoAuthor = file.metadata.authors && file.metadata.authors.some((author) => author.userId === userId);
+      canPreview = isPrivileged || isOwner || isCoAuthor;
     }
 
-    if (!hasPermission) {
+    if (!canPreview) {
       await writeAudit(req, { action: 'paper.preview', result: 'denied', targetType: 'Paper', targetId: fileId });
-      return res.status(403).json({ message: 'Access denied. You do not have permission to preview this paper.' });
+      // Match other access patterns: hide paper if it is not approved.
+      return res.status(404).json({ message: 'Paper not found' });
     }
+
     await writeAudit(req, { action: 'paper.preview', result: 'allowed', targetType: 'Paper', targetId: fileId });
 
     // Increment download/preview count when paper is accessed

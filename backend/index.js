@@ -21,10 +21,16 @@ if (missingSecrets.length > 0) {
 
 // Middleware
 const corsOptions = {
-  origin: [
-    'http://localhost:5173', // For local development
-    'http://localhost:3000'  // For local development
-  ],
+  // In dev, Vite may pick a different port (5174, 5175, ...), so allow any local dev origin.
+  // Keep this limited to localhost/127.0.0.1 only.
+  origin: (origin, cb) => {
+    if (!origin) return cb(null, true); // non-browser requests
+    const allowed =
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:') ||
+      origin === 'http://localhost:3000';
+    return cb(null, allowed);
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'user-role']
